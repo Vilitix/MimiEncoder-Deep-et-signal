@@ -1,0 +1,335 @@
+"""Step 12 — Training loop.
+
+One step:
+    out = model(wav)                                    # generator forward
+    # --- discriminator update ---
+    logits_r, _ = disc(wav)
+    logits_f, _ = disc(out.wav_hat.detach())
+    L_D = discriminator_hinge_loss(logits_r, logits_f)  -> opt_d step
+    # --- generator update ---
+    logits_f, fm_f = disc(out.wav_hat)
+    _, fm_r = disc(wav)  (detached / no_grad)
+    L_G = adv_w * generator_hinge_loss(logits_f)
+        + feat_w * feature_matching_loss(fm_r, fm_f)
+        + commit_w * out.commit_loss
+        + distill_w * cosine_distillation_loss(head(out.semantic_latent), teacher(wav))
+    -> opt_g step  (model + distillation head)
+    ema.update(model)
+
+TODOs / decisions:
+  - AdamW, lr 8e-4, betas (0.5, 0.9); weight decay 5e-2 ONLY on Transformer params
+    (build two param groups).
+  - Weight EMA with decay 0.99 (torch.optim.swa_utils.AveragedModel or your own).
+  - Does the paper update D every step? Any warm-up / LR schedule? TODO(verify)
+    NOT IN PAPER. CHOICE here: D updated every step, constant LR, no warm-up.
+  - Gradient clipping? Mixed precision (bf16)? DDP? (codebook EMA needs all_reduce under DDP)
+    CHOICE here: optional clipping (--grad-clip, off by default), fp32, single GPU.
+  - Logging: losses, gradient norms, usage per level, bandwidth and fixed audio samples.
+  - Eval: decode with all 8 codebooks; compute e.g. mel distance / SI-SDR / ViSQOL if available.
+    Not implemented here.
+"""
+
+import argparse
+import copy
+import itertools
+import time
+from contextlib import nullcontext
+from pathlib import Path
+
+import soundfile as sf
+import torch
+from torch.utils.data import DataLoader
+
+from mimi import MimiConfig, MimiModel
+from mimi.data import AudioCropDataset
+from mimi.losses import (
+    DistillationHead,
+    MultiScaleSTFTDiscriminator,
+    WavLMTeacher,
+    cosine_distillation_loss,
+    discriminator_hinge_loss,
+    feature_matching_loss,
+    generator_hinge_loss,
+)
+from mimi.losses.adversarial import l1_waveform_loss, multi_scale_mel_loss
+
+
+def build_optimizers(model: torch.nn.Module, head: torch.nn.Module, disc: torch.nn.Module, cfg: MimiConfig):
+    """Return (opt_g, opt_d). Weight decay only on Transformer parameters."""
+    t = cfg.train
+    transformer_params = (list(model.encoder_transformer.parameters()) + list(model.decoder_transformer.parameters()))
+    transformer_ids = {id(p) for p in transformer_params}
+    other_params = [p for p in model.parameters() if id(p) not in transformer_ids]
+    other_params += list(head.parameters())  # the distillation head is trained with the generator
+
+    opt_g = torch.optim.AdamW(
+        [
+            {"params": transformer_params, "weight_decay": t.weight_decay},  # 5e-2, paper §3.3.1
+            {"params": other_params, "weight_decay": 0.0},
+        ],
+        lr=t.lr,
+        betas=t.betas,
+    )
+    # CHOICE, TODO(verify): same betas as the generator, no weight decay. NOT IN PAPER.
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=t.disc_lr, betas=t.betas, weight_decay=0.0)
+    return opt_g, opt_d
+
+
+class WeightEMA:
+    """Exponential moving average of the model weights, used for evaluation (paper: decay 0.99).
+
+    Parameters are averaged; buffers (codebooks, k-means flag) are copied as they are, because
+    the codebooks already are EMAs and `initialized` is a bool.
+    """
+
+    def __init__(self, model: torch.nn.Module, decay: float):
+        self.decay = decay
+        self.model = copy.deepcopy(model).eval()
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        for p_ema, p in zip(self.model.parameters(), model.parameters()):
+            p_ema.lerp_(p.detach(), 1 - self.decay)
+        for b_ema, b in zip(self.model.buffers(), model.buffers()):
+            b_ema.copy_(b)
+
+
+def _clip(params, max_norm: float | None) -> float:
+    """Measure the pre-clip norm and stop before applying non-finite gradients."""
+    limit = float("inf") if max_norm is None else max_norm
+    return float(torch.nn.utils.clip_grad_norm_(params, limit, error_if_nonfinite=True))
+
+
+@torch.no_grad()
+def _codebook_usage(codes: torch.Tensor, bins: int) -> list[float]:
+    """Fraction of the codebook used in this batch, per level. codes: [B, n_q, T]"""
+    return [codes[:, i].unique().numel() / bins for i in range(codes.shape[1])]
+
+
+def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
+               grad_clip: float | None = None) -> dict[str, float]:
+    """One D step + one G step, returns a dict of scalar losses for logging."""
+    wav = batch
+    lw = cfg.loss
+    model.train()
+    disc.train()
+    head.train()
+
+    out = model(wav)  
+
+    # discriminator
+    opt_d.zero_grad(set_to_none=True)
+    logits_r, _ = disc(wav)
+    logits_f, _ = disc(out.wav_hat.detach())  # detached: training D sends no gradient into Mimi
+    loss_d = discriminator_hinge_loss(logits_r, logits_f)
+    loss_d.backward()
+    norm_d = _clip(disc.parameters(), grad_clip)
+    opt_d.step()
+
+    # --- generator update ---
+    # D's weights are frozen for this step: gradient flows THROUGH D into wav_hat, not into D.
+    disc.requires_grad_(False)
+    logits_f, fm_f = disc(out.wav_hat)
+    with torch.no_grad():
+        _, fm_r = disc(wav)  # real feature maps are targets
+    disc.requires_grad_(True)
+
+    loss_adv = generator_hinge_loss(logits_f)
+    loss_feat = feature_matching_loss(fm_r, fm_f)
+    loss_commit = out.commit_loss
+    loss_g = lw.adv_weight * loss_adv + lw.feat_weight * loss_feat + lw.commit_weight * loss_commit
+
+    logs = {}
+    if teacher is not None:
+        target = teacher(wav)
+        loss_distill = cosine_distillation_loss(head(out.semantic_latent), target)
+        loss_g = loss_g + lw.distill_weight * loss_distill
+        logs["distill"] = loss_distill.item()
+
+    if lw.use_reconstruction_losses:  # ablation only: the paper trains without them
+        loss_l1 = l1_waveform_loss(wav, out.wav_hat)
+        loss_mel = multi_scale_mel_loss(wav, out.wav_hat, cfg.sample_rate)
+        loss_g = loss_g + loss_l1 + loss_mel  # CHOICE, TODO(verify): unit weights
+        logs["l1"] = loss_l1.item()
+        logs["mel"] = loss_mel.item()
+
+    opt_g.zero_grad(set_to_none=True)
+    loss_g.backward()
+    norm_g = _clip([p for g in opt_g.param_groups for p in g["params"]], grad_clip)
+    opt_g.step()
+
+    logs.update({
+        "grad_norm/g": norm_g,
+        "grad_norm/d": norm_d,
+        "d": loss_d.item(),
+        "g": loss_g.item(),
+        "adv": loss_adv.item(),
+        "feat": loss_feat.item(),
+        "commit": loss_commit.item(),
+        "bandwidth_kbps": float(out.bandwidth) if out.bandwidth is not None else float("nan"),
+    })
+    for i, u in enumerate(_codebook_usage(out.codes, cfg.quantizer.bins)):
+        logs[f"usage/q{i}"] = u
+    return logs
+
+
+def save_checkpoint(path: Path, step: int, model, ema, head, disc, opt_g, opt_d, cfg: MimiConfig) -> None:
+    """Everything needed to resume, EXCEPT the frozen WavLM teacher (reloadable with from_pretrained)."""
+    torch.save({
+        "step": step,
+        "cfg": cfg,
+        "model": model.state_dict(),
+        "ema": ema.model.state_dict(),
+        "head": head.state_dict(),
+        "disc": disc.state_dict(),
+        "opt_g": opt_g.state_dict(),
+        "opt_d": opt_d.state_dict(),
+    }, path)
+
+
+@torch.no_grad()
+def save_audio_samples(out_dir: Path, step: int, ema_model, wav: torch.Tensor, sample_rate: int, n: int = 2, writer=None) -> None:
+    """Encode/decode a few clips with the EMA model (all 8 codebooks) and write real + reconstruction."""
+    wav = wav[:n]
+    wav_hat = ema_model.decode(ema_model.encode(wav))[..., : wav.shape[-1]]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(wav.shape[0]):
+        for name, audio in (("real", wav), ("recon", wav_hat)):
+            clip = audio[i].detach().cpu().clamp(-1, 1)
+            sf.write(out_dir / f"step{step:07d}_{i}_{name}.wav", clip[0].numpy(), sample_rate)
+            if writer is not None:
+                writer.add_audio(f"audio/{i}/{name}", clip, step, sample_rate=sample_rate)
+
+
+def training_writer(log_dir: Path, port: int | None, step: int):
+    """Write events when available, optionally serving them for the life of this process."""
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError as exc:
+        if port is not None:
+            raise RuntimeError("TensorBoard unavailable. Run uv sync --extra dev") from exc
+        return nullcontext()
+
+    if port is not None:
+        from tensorboard import program
+
+        server = program.TensorBoard()
+        server.configure(argv=["tensorboard", "--logdir", str(log_dir), "--host", "127.0.0.1",
+                               "--port", str(port), "--reload_interval", "5"])
+        print(f"TensorBoard {server.launch()}", flush=True)
+    return SummaryWriter(log_dir, purge_step=step + 1 if step else None, flush_secs=5)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", required=True)
+    parser.add_argument("--out", default="runs/mimi")
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--segment-seconds", type=float, default=None)
+    parser.add_argument("--steps", type=int, default=None, help="default: cfg.train.num_steps (4M)")
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument("--tensorboard", nargs="?", const=6006, type=int, metavar="PORT",
+                        help="serve the dashboard on 127.0.0.1 during training (default port 6006)")
+    parser.add_argument("--save-every", type=int, default=5000)
+    parser.add_argument("--grad-clip", type=float, default=None)
+    parser.add_argument("--no-distill", action="store_true", help="skip WavLM (quick tests, ablation)")
+    parser.add_argument("--wavlm-layer", type=int, default=None, help="WavLM hidden layer; default: last")
+    parser.add_argument("--resume", default=None, help="checkpoint to resume from")
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+
+    if args.tensorboard is not None and not 0 <= args.tensorboard <= 65535:
+        parser.error("TensorBoard port must be in 0..65535")
+    if args.log_every <= 0 or args.save_every <= 0:
+        parser.error("Logging and checkpoint intervals must be positive")
+
+    torch.manual_seed(args.seed)
+    cfg = MimiConfig()
+    if args.batch_size is not None:
+        cfg.train.batch_size = args.batch_size
+    if args.segment_seconds is not None:
+        cfg.train.segment_seconds = args.segment_seconds
+    if args.steps is not None:
+        cfg.train.num_steps = args.steps
+    device = torch.device(args.device)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- data ---
+    dataset = AudioCropDataset(args.data, sample_rate=cfg.sample_rate, segment_seconds=cfg.train.segment_seconds)
+    loader = DataLoader(
+        dataset,
+        batch_size=cfg.train.batch_size,
+        shuffle=True,
+        drop_last=len(dataset) >= cfg.train.batch_size,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+        persistent_workers=args.num_workers > 0,
+    )
+    print(f"{len(dataset)} files, batch {cfg.train.batch_size} x {cfg.train.segment_seconds}s, device {device}")
+
+    # --- models ---
+    model = MimiModel(cfg).to(device)
+    head = DistillationHead(cfg.seanet.dimension, 1024).to(device)
+    disc = MultiScaleSTFTDiscriminator(cfg.discriminator).to(device)
+    teacher = None if args.no_distill else WavLMTeacher(layer=args.wavlm_layer).to(device)
+    opt_g, opt_d = build_optimizers(model, head, disc, cfg)
+
+    step = 0
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        head.load_state_dict(ckpt["head"])
+        disc.load_state_dict(ckpt["disc"])
+        opt_g.load_state_dict(ckpt["opt_g"])
+        opt_d.load_state_dict(ckpt["opt_d"])
+        step = ckpt["step"]
+    ema = WeightEMA(model, cfg.train.ema_decay)
+    if args.resume:
+        ema.model.load_state_dict(ckpt["ema"])
+        del ckpt
+
+    n_params = sum(p.numel() for p in model.parameters()) / 1e6
+    print(f"Mimi {n_params:.1f}M params, discriminator {sum(p.numel() for p in disc.parameters()) / 1e6:.2f}M")
+
+    batches = itertools.chain.from_iterable(itertools.repeat(loader))
+    preview = None
+    with training_writer(out_dir / "tb", args.tensorboard, step) as writer:
+        last_log = step
+        t0 = time.monotonic()
+        while step < cfg.train.num_steps:
+            wav = next(batches).to(device, non_blocking=True)
+            if preview is None:
+                preview = wav[:2].clone()  # compare the same crops throughout this invocation
+            logs = train_step(wav, model, head, teacher, disc, opt_g, opt_d, cfg, grad_clip=args.grad_clip)
+            ema.update(model)
+            step += 1
+
+            if step % args.log_every == 0 or step == 1 or step == cfg.train.num_steps:
+                now = time.monotonic()
+                dt = (now - t0) / (step - last_log)
+                t0, last_log = now, step
+                if writer is not None:
+                    writer.add_scalar("performance/seconds_per_step", dt, step)
+                    if device.type == "cuda":
+                        writer.add_scalar("performance/peak_allocated_GiB",
+                                          torch.cuda.max_memory_allocated(device) / 2**30, step)
+                usage_vals = [v for k, v in logs.items() if k.startswith("usage/")]
+                usage = sum(usage_vals) / len(usage_vals)  # levels used this step (quantizer dropout)
+                main_logs = " ".join(f"{k} {v:.3f}" for k, v in logs.items() if not k.startswith("usage/"))
+                print(f"step {step} | {main_logs} | mean codebook usage {usage:.2f} | {dt:.2f}s/step", flush=True)
+                if writer is not None:
+                    for k, v in logs.items():
+                        writer.add_scalar(k, v, step)
+
+            if step % args.save_every == 0 or step == cfg.train.num_steps:
+                save_checkpoint(out_dir / "last.pt", step, model, ema, head, disc, opt_g, opt_d, cfg)
+                save_audio_samples(out_dir / "samples", step, ema.model, preview, cfg.sample_rate, writer=writer)
+
+
+if __name__ == "__main__":
+    main()

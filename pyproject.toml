@@ -1,0 +1,23 @@
+[project]
+name = "mimi"
+version = "0.0.1"
+description = "Mimi neural audio codec, re-implemented from scratch for learning"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "torchaudio>=2.2",
+    "einops",
+    "numpy",
+    "soundfile",
+    "transformers",  # only for the WavLM teacher (semantic distillation)
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "tensorboard"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["mimi*"]
