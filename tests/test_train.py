@@ -41,6 +41,8 @@ def test_training_events(tmp_path, monkeypatch):
         values = events.Scalars(tag)
         assert [x.step for x in values] == [1, 2]
         assert all(math.isfinite(x.value) for x in values)
+    for tag in ("perplexity", "utilization", "tokens"):
+        assert len(events.Scalars(f"train_window/{tag}/q0")) == 2
     first, last = events.Audio("audio/0/real")
     assert first.encoded_audio_string == last.encoded_audio_string
     assert events.Audio("audio/0/recon")[-1].sample_rate == 24000

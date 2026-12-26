@@ -50,11 +50,14 @@ class AudioCropDataset(Dataset):
         return len(self.files)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
+        _, n_frames, sr = self.files[idx]
+        seg = round(self.segment_seconds * sr)
+        return self.read_crop(idx, random.randint(0, max(0, n_frames - seg)))
+
+    def read_crop(self, idx: int, start: int) -> torch.Tensor:
+        """Read a crop beginning at a specified source-frame offset."""
         path, n_frames, sr = self.files[idx]
-
-
-        seg = int(round(self.segment_seconds * sr))
-        start = random.randint(0, n_frames - seg) if n_frames > seg else 0
+        seg = round(self.segment_seconds * sr)
         audio, _ = sf.read(str(path), start=start, stop=min(start + seg, n_frames),dtype="float32", always_2d=True)   # [frames, channels], only this slice
         wav = torch.from_numpy(audio).t().mean(dim=0, keepdim=True)  # [1, frames], mono
 

@@ -8,12 +8,19 @@ dependencies = [
     "torchaudio>=2.2",
     "einops",
     "numpy",
-    "soundfile",
+    "soundfile>=0.12",
+    "scipy",
+    "huggingface-hub>=0.25",
     "transformers",  # only for the WavLM teacher (semantic distillation)
+    "pystoi>=0.4.1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "tensorboard"]
+dev = [
+    "pytest",
+    "tensorboard",
+    "visqol-python>=3.8.0",
+]
 
 [build-system]
 requires = ["setuptools>=61"]

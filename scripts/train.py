@@ -25,8 +25,7 @@ TODOs / decisions:
   - Gradient clipping? Mixed precision (bf16)? DDP? (codebook EMA needs all_reduce under DDP)
     CHOICE here: optional clipping (--grad-clip, off by default), fp32, single GPU.
   - Logging: losses, gradient norms, usage per level, bandwidth and fixed audio samples.
-  - Eval: decode with all 8 codebooks; compute e.g. mel distance / SI-SDR / ViSQOL if available.
-    Not implemented here.
+  - Validation: compare EMA checkpoints at full bitrate on fixed held-out crops.
 """
 
 import argparse
@@ -42,6 +41,7 @@ from torch.utils.data import DataLoader
 
 from mimi import MimiConfig, MimiModel
 from mimi.data import AudioCropDataset
+from mimi.evaluation import CodecValidation, codebook_stats
 from mimi.losses import (
     DistillationHead,
     MultiScaleSTFTDiscriminator,
@@ -109,7 +109,7 @@ def _codebook_usage(codes: torch.Tensor, bins: int) -> list[float]:
 
 
 def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
-               grad_clip: float | None = None) -> dict[str, float]:
+               grad_clip: float | None = None, counts: torch.Tensor | None = None) -> dict[str, float]:
     """One D step + one G step, returns a dict of scalar losses for logging."""
     wav = batch
     lw = cfg.loss
@@ -170,6 +170,9 @@ def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
         "commit": loss_commit.item(),
         "bandwidth_kbps": float(out.bandwidth) if out.bandwidth is not None else float("nan"),
     })
+    if counts is not None:
+        indices = out.codes.transpose(0, 1).flatten(1)
+        counts[:indices.size(0)].scatter_add_(1, indices, torch.ones_like(indices))
     for i, u in enumerate(_codebook_usage(out.codes, cfg.quantizer.bins)):
         logs[f"usage/q{i}"] = u
     return logs
@@ -225,6 +228,9 @@ def training_writer(log_dir: Path, port: int | None, step: int):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
+    parser.add_argument("--val-data", help="held-out WAV/FLAC directory for fixed-rate validation")
+    parser.add_argument("--val-every", type=int, default=1000, help="steps between validations")
+    parser.add_argument("--val-clips", type=int, default=64, help="maximum number of fixed 4-second crops")
     parser.add_argument("--out", default="runs/mimi")
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--segment-seconds", type=float, default=None)
@@ -246,6 +252,13 @@ def main():
         parser.error("TensorBoard port must be in 0..65535")
     if args.log_every <= 0 or args.save_every <= 0:
         parser.error("Logging and checkpoint intervals must be positive")
+
+    if args.val_every <= 0 or args.val_clips <= 0:
+        parser.error("Validation interval and clip count must be positive")
+    if args.val_data:
+        train_root, val_root = Path(args.data).resolve(), Path(args.val_data).resolve()
+        if train_root.is_relative_to(val_root) or val_root.is_relative_to(train_root):
+            parser.error("Use separate, non-overlapping training and validation directories")
 
     torch.manual_seed(args.seed)
     cfg = MimiConfig()
@@ -271,6 +284,9 @@ def main():
         persistent_workers=args.num_workers > 0,
     )
     print(f"{len(dataset)} files, batch {cfg.train.batch_size} x {cfg.train.segment_seconds}s, device {device}")
+
+    validation = CodecValidation(val_root, cfg, args.val_clips) if args.val_data else None
+    counts = torch.zeros(cfg.quantizer.n_q, cfg.quantizer.bins, dtype=torch.long, device=device)
 
     # --- models ---
     model = MimiModel(cfg).to(device)
@@ -303,9 +319,9 @@ def main():
         t0 = time.monotonic()
         while step < cfg.train.num_steps:
             wav = next(batches).to(device, non_blocking=True)
-            if preview is None:
+            if validation is None and preview is None:
                 preview = wav[:2].clone()  # compare the same crops throughout this invocation
-            logs = train_step(wav, model, head, teacher, disc, opt_g, opt_d, cfg, grad_clip=args.grad_clip)
+            logs = train_step(wav, model, head, teacher, disc, opt_g, opt_d, cfg, grad_clip=args.grad_clip, counts=counts)
             ema.update(model)
             step += 1
 
@@ -325,10 +341,17 @@ def main():
                 if writer is not None:
                     for k, v in logs.items():
                         writer.add_scalar(k, v, step)
+                    for k, v in codebook_stats(counts).items():
+                        writer.add_scalar(f"train_window/{k}", v, step)
+                counts.zero_()
 
             if step % args.save_every == 0 or step == cfg.train.num_steps:
                 save_checkpoint(out_dir / "last.pt", step, model, ema, head, disc, opt_g, opt_d, cfg)
-                save_audio_samples(out_dir / "samples", step, ema.model, preview, cfg.sample_rate, writer=writer)
+                if validation is None:
+                    save_audio_samples(out_dir / "samples", step, ema.model, preview, cfg.sample_rate, writer=writer)
+
+            if validation is not None and (step % args.val_every == 0 or step == cfg.train.num_steps):
+                validation.evaluate(ema.model, teacher, step, out_dir, writer)
 
 
 if __name__ == "__main__":

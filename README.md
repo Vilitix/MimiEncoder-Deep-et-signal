@@ -45,4 +45,5 @@ Each step has unit tests in `tests/` you can run with `pytest -x tests/test_<x>.
 | 12 | `scripts/train.py` | GAN training loop, EMA of weights, optimizer groups | — |
 
 ## AI Use
-To generate global architecture and tests with empty functions and todos, done step by step with the order given above with some ai guidance correcting implementations mistakes
+To generate global architecture and tests with empty functions and todos, done step by step with the order given above with some ai guidance correcting implementations mistakes.
+For training, adding evaluations metrics to the tensorboard and getting the data we chose were done by the AI
