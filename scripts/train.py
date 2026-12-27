@@ -20,8 +20,8 @@ TODOs / decisions:
   - AdamW, lr 8e-4, betas (0.5, 0.9); weight decay 5e-2 ONLY on Transformer params
     (build two param groups).
   - Weight EMA with decay 0.99 (torch.optim.swa_utils.AveragedModel or your own).
-  - Does the paper update D every step? Any warm-up / LR schedule? TODO(verify)
-    NOT IN PAPER. CHOICE here: D updated every step, constant LR, no warm-up.
+  - D updated every step. Optional linear warmup, stable peak and cosine decay (WSD).
+    Defaults reproduce the constant-rate baseline.
   - Gradient clipping? Mixed precision (bf16)? DDP? (codebook EMA needs all_reduce under DDP)
     CHOICE here: optional clipping (--grad-clip, off by default), fp32, single GPU.
   - Logging: losses, gradient norms, usage per level, bandwidth and fixed audio samples.
@@ -31,6 +31,7 @@ TODOs / decisions:
 import argparse
 import copy
 import itertools
+import math
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -75,6 +76,16 @@ def build_optimizers(model: torch.nn.Module, head: torch.nn.Module, disc: torch.
     return opt_g, opt_d
 
 
+def set_learning_rates(opt_g, opt_d, cfg: MimiConfig, update: int):
+    """Use the global update and saved config so resume never restarts warmup."""
+    factor = cfg.train.lr_factor(update)
+    rates = {"lr/g": cfg.train.lr * factor, "lr/d": cfg.train.disc_lr * factor}
+    for opt, rate in ((opt_g, rates["lr/g"]), (opt_d, rates["lr/d"])):
+        for group in opt.param_groups:
+            group["lr"] = rate
+    return rates
+
+
 class WeightEMA:
     """Exponential moving average of the model weights, used for evaluation (paper: decay 0.99).
 
@@ -110,24 +121,56 @@ def _codebook_usage(codes: torch.Tensor, bins: int) -> list[float]:
 
 def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
                grad_clip: float | None = None, counts: torch.Tensor | None = None) -> dict[str, float]:
-    """One D step + one G step, returns a dict of scalar losses for logging."""
-    wav = batch
-    lw = cfg.loss
+    """Average microbatch gradients before clipping each optimizer once."""
+    batches = (batch,) if isinstance(batch, torch.Tensor) else batch
+    n = len(batches)
     model.train()
     disc.train()
     head.train()
-
-    out = model(wav)  
-
-    # discriminator
     opt_d.zero_grad(set_to_none=True)
-    logits_r, _ = disc(wav)
-    logits_f, _ = disc(out.wav_hat.detach())  # detached: training D sends no gradient into Mimi
-    loss_d = discriminator_hinge_loss(logits_r, logits_f)
-    loss_d.backward()
+    opt_g.zero_grad(set_to_none=True)
+
+    def backward_d(wav, fake):
+        real_logits, _ = disc(wav)
+        fake_logits, _ = disc(fake.detach())
+        loss = discriminator_hinge_loss(real_logits, fake_logits)
+        (loss / n).backward()
+        return loss.item() / n
+
+    if n == 1:
+        out = model(batches[0])
+        loss_d = backward_d(batches[0], out.wav_hat)
+    else:
+        # Replay the same crops, dropout masks and transient codebook updates for G
+        # after D steps. This avoids keeping n generator graphs in GPU memory.
+        device = batches[0].device
+        devices = [device.index] if device.type == "cuda" else []
+        buffers = [(buf, buf.clone()) for buf in model.quantizer.buffers()]
+        with torch.random.fork_rng(devices=devices):
+            loss_d = 0.
+            for wav in batches:
+                with torch.no_grad():
+                    fake = model(wav).wav_hat
+                loss_d += backward_d(wav, fake)
+        for buf, snapshot in buffers:
+            buf.copy_(snapshot)
+
     norm_d = _clip(disc.parameters(), grad_clip)
     opt_d.step()
+    logs = {}
+    for wav in batches:
+        result = backward_g(wav, out if n == 1 else model(wav), head, teacher, disc, cfg, counts, n)
+        for key, value in result.items():
+            logs[key] = logs.get(key, 0.) + value / n
+    params = [p for group in opt_g.param_groups for p in group["params"]]
+    norm_g = _clip(params, grad_clip)
+    opt_g.step()
+    logs.update({"grad_norm/g": norm_g, "grad_norm/d": norm_d, "d": loss_d})
+    return logs
 
+
+def backward_g(wav, out, head, teacher, disc, cfg, counts, n):
+    lw = cfg.loss
     # --- generator update ---
     # D's weights are frozen for this step: gradient flows THROUGH D into wav_hat, not into D.
     disc.requires_grad_(False)
@@ -155,15 +198,8 @@ def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
         logs["l1"] = loss_l1.item()
         logs["mel"] = loss_mel.item()
 
-    opt_g.zero_grad(set_to_none=True)
-    loss_g.backward()
-    norm_g = _clip([p for g in opt_g.param_groups for p in g["params"]], grad_clip)
-    opt_g.step()
-
+    (loss_g / n).backward()
     logs.update({
-        "grad_norm/g": norm_g,
-        "grad_norm/d": norm_d,
-        "d": loss_d.item(),
         "g": loss_g.item(),
         "adv": loss_adv.item(),
         "feat": loss_feat.item(),
@@ -180,6 +216,7 @@ def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
 
 def save_checkpoint(path: Path, step: int, model, ema, head, disc, opt_g, opt_d, cfg: MimiConfig) -> None:
     """Everything needed to resume, EXCEPT the frozen WavLM teacher (reloadable with from_pretrained)."""
+    temp = path.with_suffix(".pt.tmp")
     torch.save({
         "step": step,
         "cfg": cfg,
@@ -189,7 +226,8 @@ def save_checkpoint(path: Path, step: int, model, ema, head, disc, opt_g, opt_d,
         "disc": disc.state_dict(),
         "opt_g": opt_g.state_dict(),
         "opt_d": opt_d.state_dict(),
-    }, path)
+    }, temp)
+    temp.replace(path)
 
 
 @torch.no_grad()
@@ -226,15 +264,26 @@ def training_writer(log_dir: Path, port: int | None, step: int):
 
 
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
     parser.add_argument("--val-data", help="held-out WAV/FLAC directory for fixed-rate validation")
     parser.add_argument("--val-every", type=int, default=1000, help="steps between validations")
     parser.add_argument("--val-clips", type=int, default=64, help="maximum number of fixed 4-second crops")
     parser.add_argument("--out", default="runs/mimi")
+    parser.add_argument("--accum-steps", type=int, help="microbatches per D/G update (default 1)")
+    parser.add_argument("--data-seed", type=int, help="independent shuffle and worker seed for matched trials")
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--segment-seconds", type=float, default=None)
     parser.add_argument("--steps", type=int, default=None, help="default: cfg.train.num_steps (4M)")
+    parser.add_argument("--max-minutes", type=float, help="stop after this many minutes, then save and validate")
+    parser.add_argument("--lr", type=float, help="generator peak LR")
+    parser.add_argument("--disc-lr", type=float, help="discriminator peak LR")
+    parser.add_argument("--warmup-steps", type=int, help="linear warmup updates (default 0)")
+    parser.add_argument("--warmup-start-factor", type=float, help="initial fraction of each peak LR (default 0.01)")
+    parser.add_argument("--decay-steps", type=int, help="final cosine decay updates for WSD (default 0)")
+    parser.add_argument("--min-lr-factor", type=float, help="final fraction of each peak LR (default 0.1)")
+    parser.add_argument("--schedule-steps", type=int, help="last update of decay (defaults to --steps on a new run)")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--log-every", type=int, default=50)
@@ -248,8 +297,16 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
+    deadline = math.inf
+    if args.max_minutes is not None:
+        if not math.isfinite(args.max_minutes) or args.max_minutes <= 0:
+            parser.error("--max-minutes must be finite and positive")
+        deadline = started + 60 * args.max_minutes
+
     if args.tensorboard is not None and not 0 <= args.tensorboard <= 65535:
         parser.error("TensorBoard port must be in 0..65535")
+    if args.grad_clip is not None and (not math.isfinite(args.grad_clip) or args.grad_clip <= 0):
+        parser.error("--grad-clip must be finite and positive")
     if args.log_every <= 0 or args.save_every <= 0:
         parser.error("Logging and checkpoint intervals must be positive")
 
@@ -261,13 +318,23 @@ def main():
             parser.error("Use separate, non-overlapping training and validation directories")
 
     torch.manual_seed(args.seed)
-    cfg = MimiConfig()
-    if args.batch_size is not None:
-        cfg.train.batch_size = args.batch_size
-    if args.segment_seconds is not None:
-        cfg.train.segment_seconds = args.segment_seconds
+    ckpt = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    cfg = ckpt["cfg"] if ckpt is not None else MimiConfig()
+    for key in ("accum_steps", "batch_size", "segment_seconds", "lr", "disc_lr", "warmup_steps",
+                "warmup_start_factor", "decay_steps", "min_lr_factor", "schedule_steps"):
+        if getattr(args, key) is not None:
+            setattr(cfg.train, key, getattr(args, key))
     if args.steps is not None:
         cfg.train.num_steps = args.steps
+    try:
+        cfg.train.validate_schedule()
+    except ValueError as exc:
+        parser.error(str(exc))
+    t = cfg.train
+    if t.accum_steps < 1:
+        parser.error("--accum-steps must be positive")
+    print(f"Peak LR G={t.lr:g} D={t.disc_lr:g}, warmup={t.warmup_steps}, "
+          f"decay={t.decay_steps}, decay end={t.schedule_steps if t.decay_steps else 'off'}")
     device = torch.device(args.device)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -278,12 +345,13 @@ def main():
         dataset,
         batch_size=cfg.train.batch_size,
         shuffle=True,
+        generator=torch.Generator().manual_seed(args.data_seed) if args.data_seed is not None else None,
         drop_last=len(dataset) >= cfg.train.batch_size,
         num_workers=args.num_workers,
         pin_memory=device.type == "cuda",
         persistent_workers=args.num_workers > 0,
     )
-    print(f"{len(dataset)} files, batch {cfg.train.batch_size} x {cfg.train.segment_seconds}s, device {device}")
+    print(f"{len(dataset)} files, batch {cfg.train.batch_size} x {cfg.train.segment_seconds}s, accum {t.accum_steps}, device {device}")
 
     validation = CodecValidation(val_root, cfg, args.val_clips) if args.val_data else None
     counts = torch.zeros(cfg.quantizer.n_q, cfg.quantizer.bins, dtype=torch.long, device=device)
@@ -296,8 +364,7 @@ def main():
     opt_g, opt_d = build_optimizers(model, head, disc, cfg)
 
     step = 0
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+    if ckpt is not None:
         model.load_state_dict(ckpt["model"])
         head.load_state_dict(ckpt["head"])
         disc.load_state_dict(ckpt["disc"])
@@ -305,7 +372,7 @@ def main():
         opt_d.load_state_dict(ckpt["opt_d"])
         step = ckpt["step"]
     ema = WeightEMA(model, cfg.train.ema_decay)
-    if args.resume:
+    if ckpt is not None:
         ema.model.load_state_dict(ckpt["ema"])
         del ckpt
 
@@ -317,41 +384,60 @@ def main():
     with training_writer(out_dir / "tb", args.tensorboard, step) as writer:
         last_log = step
         t0 = time.monotonic()
+        clipped = {"g": 0, "d": 0}
         while step < cfg.train.num_steps:
-            wav = next(batches).to(device, non_blocking=True)
+            microbatches = [next(batches).to(device, non_blocking=True) for _ in range(t.accum_steps)]
             if validation is None and preview is None:
-                preview = wav[:2].clone()  # compare the same crops throughout this invocation
-            logs = train_step(wav, model, head, teacher, disc, opt_g, opt_d, cfg, grad_clip=args.grad_clip, counts=counts)
+                preview = microbatches[0][:2].clone()  # compare the same crops throughout this invocation
+            rates = set_learning_rates(opt_g, opt_d, cfg, step + 1)
+            logs = train_step(microbatches, model, head, teacher, disc, opt_g, opt_d, cfg,
+                              grad_clip=args.grad_clip, counts=counts)
             ema.update(model)
             step += 1
 
-            if step % args.log_every == 0 or step == 1 or step == cfg.train.num_steps:
+            if args.grad_clip is not None:
+                for name in clipped:
+                    clipped[name] += logs[f"grad_norm/{name}"] > args.grad_clip
+
+            time_up = time.monotonic() >= deadline
+            final = time_up or step == t.num_steps
+            if step % args.log_every == 0 or step == 1 or final:
                 now = time.monotonic()
-                dt = (now - t0) / (step - last_log)
+                interval = step - last_log
+                dt = (now - t0) / interval
                 t0, last_log = now, step
                 if writer is not None:
                     writer.add_scalar("performance/seconds_per_step", dt, step)
+                    writer.add_scalar("performance/audio_hours", step * t.accum_steps * t.batch_size *
+                                      t.segment_seconds / 3600, step)
                     if device.type == "cuda":
                         writer.add_scalar("performance/peak_allocated_GiB",
                                           torch.cuda.max_memory_allocated(device) / 2**30, step)
                 usage_vals = [v for k, v in logs.items() if k.startswith("usage/")]
                 usage = sum(usage_vals) / len(usage_vals)  # levels used this step (quantizer dropout)
                 main_logs = " ".join(f"{k} {v:.3f}" for k, v in logs.items() if not k.startswith("usage/"))
-                print(f"step {step} | {main_logs} | mean codebook usage {usage:.2f} | {dt:.2f}s/step", flush=True)
+                print(f"step {step} | lr G {rates['lr/g']:.3g} D {rates['lr/d']:.3g} | {main_logs} | mean codebook usage {usage:.2f} | {dt:.2f}s/step", flush=True)
                 if writer is not None:
-                    for k, v in logs.items():
+                    if args.grad_clip is not None:
+                        for name in clipped:
+                            writer.add_scalar(f"train_window/clip_fraction/{name}", clipped[name] / interval, step)
+                    for k, v in {**logs, **rates}.items():
                         writer.add_scalar(k, v, step)
                     for k, v in codebook_stats(counts).items():
                         writer.add_scalar(f"train_window/{k}", v, step)
+                clipped = {"g": 0, "d": 0}
                 counts.zero_()
 
-            if step % args.save_every == 0 or step == cfg.train.num_steps:
+            if step % args.save_every == 0 or final:
                 save_checkpoint(out_dir / "last.pt", step, model, ema, head, disc, opt_g, opt_d, cfg)
                 if validation is None:
                     save_audio_samples(out_dir / "samples", step, ema.model, preview, cfg.sample_rate, writer=writer)
 
-            if validation is not None and (step % args.val_every == 0 or step == cfg.train.num_steps):
+            if validation is not None and (step % args.val_every == 0 or final):
                 validation.evaluate(ema.model, teacher, step, out_dir, writer)
+            if time_up:
+                print(f"Time budget reached. Saved step {step}.", flush=True)
+                break
 
 
 if __name__ == "__main__":

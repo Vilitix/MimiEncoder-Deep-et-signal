@@ -59,7 +59,7 @@ def _visqol_api():
 class CodecValidation:
     """Compare EMA checkpoints on the same center crops, including across restarts."""
 
-    def __init__(self, root, cfg, n_clips, seconds=4):
+    def __init__(self, root, cfg, n_clips, seconds=4, exclude=()):
         from pystoi import stoi
 
         self.stoi = stoi
@@ -67,7 +67,9 @@ class CodecValidation:
         self.visqol = _visqol_api()
         dataset = AudioCropDataset(root, cfg.sample_rate, seconds, min_seconds=seconds)
         # A local RNG keeps validation independent of training seeds and batch order.
-        indices = random.Random(0).sample(range(len(dataset)), min(n_clips, len(dataset)))
+        excluded = set(exclude)
+        pool = [i for i, (path, _, _) in enumerate(dataset.files) if str(path.relative_to(root)) not in excluded]
+        indices = random.Random(0).sample(pool, min(n_clips, len(pool)))
         self.clips = []
         for i in indices:
             path, frames, sr = dataset.files[i]

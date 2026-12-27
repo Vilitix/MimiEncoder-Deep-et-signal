@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mimi · Listening room</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f5ef;color:#192923;font:16px/1.5 system-ui,sans-serif;margin:0}
+main{width:min(760px,94%);margin:5vh auto}header,footer,.line{display:flex;align-items:center;justify-content:space-between;gap:.8em}
+header{font-weight:650;font-size:.88rem;color:#366454}h1{font-size:clamp(1.7em,5vw,2.4em);letter-spacing:-.04em;margin:.4em 0}
+progress,input{accent-color:#147155;width:100%}progress{height:6px;margin-top:12px}
+section{padding:1em 1.25em;background:white;border-radius:20px;margin:1.2em 0}
+.line{padding:.75em 0;border-bottom:1px solid #e6e9e2}.line:last-child{border:0}
+button{background:#e2eee8;color:#104938;font:inherit;font-weight:600;border:0;border-radius:12px;padding:.7em 1em;cursor:pointer}
+button:hover{background:#c9e6d9}button:disabled{opacity:.5;cursor:default}
+.primary,button.playing{background:#16523e;color:#fff}.line button{min-width:5.1em}
+input{min-width:0}output{min-width:2.4em;text-align:right;font:600 1.15em monospace}
+audio{max-width:100%;width:100%;display:block}small{color:#51645c}#message{font-weight:500;color:#974309}
+footer{flex-wrap:wrap}#results{white-space:pre-wrap}p{margin:.5em 0}
+</style>
+<main>
+<header><span>MIMI &nbsp; / &nbsp; 1.1 kbps</span><span id="counter"></span></header>
+<progress id="progress" max="30" value="0"></progress>
+<h1>How close is each voice?</h1>
+<p>Use headphones at a comfortable volume. Listen to the reference, then rate each sample for similarity in voice, clarity and sound quality. One is identical to the reference. Give that one 100.</p>
+<section><div class="line"><strong>Reference</strong><small>10 seconds</small></div>
+<audio id="ref" controls preload="metadata"></audio></section>
+<header><span>0 · Very poor</span><span>50 · Fair</span><span>100 · Identical</span></header>
+<section id="choices"></section>
+<p id="message" role="status"></p>
+<footer><button id="previous">Back</button><button id="save">Export ratings</button><button class="primary" id="next">Next trial →</button></footer>
+<p><small>Order is randomized. Export before closing the page. A partial export includes only completed trials.</small></p>
+<div id="results"></div>
+</main>
+<script>
+const sources=/*SOURCES*/, count=30;
+const el=id=>document.getElementById(id);
+const ref=el('ref'), trials=Array.from({length:count},()=>{
+  const shuffled=sources.map(([name,path])=>({name,path,score:null,heard:false}));
+  for(let i=shuffled.length-1;i>0;i--){
+    const j=Math.floor(Math.random()*(i+1));
+    [shuffled[i],shuffled[j]]=[shuffled[j],shuffled[i]];
+  }
+  return {heard:false,samples:shuffled};
+});
+let index=0, active=ref, finished=false;
+function play(audio){
+  if(active!==audio) active.pause();
+  active=audio;
+}
+function complete(t){return t.heard&&t.samples.every(s=>s.heard&&s.score!==null)}
+function draw(){
+  active.pause();
+  const t=trials[index];
+  el('counter').textContent='Trial '+(index+1)+' of '+count;
+  el('progress').value=index;
+  el('message').textContent='';
+  ref.src=sources.at(-2)[1]+index+'.wav';
+  ref.onplaying=()=>{play(ref);t.heard=true};
+  el('choices').replaceChildren();
+  t.samples.forEach((s,i)=>{
+    const row=document.createElement('div'), label=String.fromCharCode(65+i);
+    row.className='line';
+    row.innerHTML='<button></button><input type="range" min="0" max="100" aria-label="Score for '+label+'"><output></output>';
+    const [button,slider,score]=row.children, audio=new Audio();
+    audio.preload='none';
+    audio.src=s.path+index+'.wav';
+    button.textContent='▶ '+label;
+    button.onclick=()=>{if(audio.paused){play(audio);audio.play().catch(()=>{el('message').textContent='Unable to play sample. Check the audio files.'})}else audio.pause()};
+    audio.onplaying=()=>{s.heard=true;button.className='playing';button.textContent='Ⅱ '+label};
+    audio.onpause=()=>{button.className='';button.textContent='▶ '+label};
+    slider.value=s.score??50;
+    score.textContent=s.score??'–';
+    slider.oninput=slider.onclick=()=>{s.score=Number(slider.value);score.textContent=s.score};
+    el('choices').append(row);
+  });
+  el('previous').disabled=index===0;
+  el('next').textContent=index===count-1?'Finish':'Next trial →';
+}
+el('previous').onclick=()=>{index--;draw()};
+el('next').onclick=()=>{
+  if(!complete(trials[index])){el('message').textContent='Play the reference and every sample, then set each score.';return}
+  if(index<count-1){index++;draw();return}
+  active.pause();finished=true;el('progress').value=count;
+  el('next').disabled=el('previous').disabled=true;
+  el('choices').replaceChildren();
+  el('results').textContent='Mean similarity out of 100\n'+sources.map(([name])=>name+'   '+(trials.reduce((sum,t)=>sum+t.samples.find(s=>s.name===name).score,0)/count).toFixed(1)).join('\n');
+};
+el('save').onclick=()=>{
+  const scores=trials.flatMap((t,i)=>complete(t)?[{trial:i,ratings:t.samples.map(({name,score})=>({name,score}))}]:[]);
+  if(!scores.length){el('message').textContent='Complete at least one trial to export.';return}
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([JSON.stringify({finished,scores},null,2)],{type:'application/json'}));
+  link.download='mimi-listening.json';link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+draw();
+</script>
+</html>

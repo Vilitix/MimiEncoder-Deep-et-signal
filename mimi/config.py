@@ -97,6 +97,39 @@ class TrainConfig:
     ema_decay: float = 0.99           # EMA of model weights (for eval)
     quantization_rate: float = 0.5    # apply quantization to 50% of the sequences
     disc_lr: float = 8e-4             # TODO(verify)
+    accum_steps: int = 1
+    warmup_steps: int = 0
+    decay_steps: int = 0
+    schedule_steps: int | None = None  # fixed horizon, independent of stopping/resuming
+    warmup_start_factor: float = 0.01
+    min_lr_factor: float = 0.1
+
+    def validate_schedule(self):
+        if not all(math.isfinite(lr) and lr > 0 for lr in (self.lr, self.disc_lr)):
+            raise ValueError("Generator and discriminator peak rates must be finite and positive")
+        if not (0 <= self.warmup_start_factor <= 1 and 0 <= self.min_lr_factor <= 1):
+            raise ValueError("Learning rate factors must be in [0, 1]")
+        if self.num_steps < 1 or self.warmup_steps < 0 or self.decay_steps < 0:
+            raise ValueError("Steps must be positive and phase lengths nonnegative")
+        if self.decay_steps and self.schedule_steps is None:
+            self.schedule_steps = self.num_steps  # persist the original end step in the checkpoint
+        if self.schedule_steps is not None:
+            if self.schedule_steps < max(1, self.warmup_steps) + self.decay_steps:
+                raise ValueError("Schedule needs room for at least one peak update before decay")
+
+    def lr_factor(self, update: int) -> float:
+        """Multiplier for a one-based optimizer update. A one-step warmup reaches peak immediately."""
+        if update < self.warmup_steps:
+            progress = (update - 1) / (self.warmup_steps - 1)
+            return self.warmup_start_factor + (1 - self.warmup_start_factor) * progress
+        if self.decay_steps:
+            end = self.schedule_steps if self.schedule_steps is not None else self.num_steps
+            start = end - self.decay_steps
+            if update > start:
+                progress = min(1.0, (update - start) / self.decay_steps)
+                cosine = 0.5 * (1 + math.cos(math.pi * progress))
+                return self.min_lr_factor + (1 - self.min_lr_factor) * cosine
+        return 1.0
 
 
 @dataclass
