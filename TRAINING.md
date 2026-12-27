@@ -1,5 +1,8 @@
 # Mimi training and evaluation
 
+See [Mimi training compute and scaling](MIMI_SCALING.md) for Kyutai's published
+run data, measured RTX 5070 Ti throughput and the next experiments to run.
+
 ## Local run
 
 The training root is `data/train`. Keep the held-out LibriTTS-R development
