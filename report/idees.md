@@ -1,0 +1,1 @@
+dans le ipynb des demos vocales de notre encodeur comme cours signal et que pas mal d analyse spectrale avec wavlm distillation et loss sur le spectre en parler pas mal
