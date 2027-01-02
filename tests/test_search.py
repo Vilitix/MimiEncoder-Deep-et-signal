@@ -79,3 +79,40 @@ def test_halving_equal_audio_and_resume(tmp_path, monkeypatch):
     search.search(root)
     assert updates == [5000]*7 + [10000]*3 + [25000]*2
     assert "Confirmation on 64" in (root / "summary.md").read_text()
+
+
+@pytest.mark.parametrize("leading", [50000, 100000])
+def test_extension_promotes_one_arm(tmp_path, monkeypatch, leading):
+    from scripts import extend
+
+    monkeypatch.chdir(tmp_path)
+    manifest = tmp_path / "data/extension/manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("{}")
+    stages = []
+    def report(directory, step):
+        best = extend.TRIALS[leading] in directory.parts
+        return dict(clips=["a"], bitrate_kbps=1.1, metrics=dict(
+            stoi_clips=1, visqol_moslqo_clips=1, stoi=.85 if best else .78, visqol_moslqo=3.5))
+    monkeypatch.setattr(extend, "read_metrics", report)
+    monkeypatch.setattr(extend, "evaluate", lambda ckpt, out, step, **kw: report(out, step))
+    monkeypatch.setattr(extend, "run_stage", lambda s, budget: stages.append((s, budget)))
+    extend.main()
+    assert stages == [(50000, 5000), (100000, 5000), (leading, 68000)]
+    selection = json.loads((extend.ROOT / "selection.json").read_text())
+    assert selection["final_step"] == leading + 68000
+    for start in extend.TRIALS:
+        first = extend.train_args(start, 5000, 0)
+        second = extend.train_args(start, 68000, 5000)
+        assert str(start + 55000) in second
+        assert second[second.index("--decay-steps") + 1] == "13000"
+        initial, resumed = extend.stage_commands(start, 5000, 0)
+        assert initial[initial.index("--steps") + 1] == str(start + 1000)
+        assert resumed[resumed.index("--data-seed") + 1] == "20262230"
+        assert list(extend.stage_commands(start, 5000, 1000)) == [resumed]
+        for args in (first, second):
+            assert "--cudnn-benchmark" in args
+            assert args[args.index("--compile-transformers") + 1] == "default"
+        assert first[first.index("--data-seed")+1] == "20261230"
+        assert first[first.index("--schedule-steps")+1] == second[second.index("--steps")+1]
+        assert second[second.index("--resume")+1].endswith("/last.pt")

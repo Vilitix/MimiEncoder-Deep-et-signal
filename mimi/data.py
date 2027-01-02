@@ -18,7 +18,7 @@ class AudioCropDataset(Dataset):
     """Returns random mono crops [1, segment_samples] at `sample_rate`.
 
     __init__ only indexes the files (path, length, sample rate) from their headers: no audio is
-    loaded. __getitem__ reads only the slice it needs, converts to mono, resamples, and pads.
+    loaded. __getitem__ reads a crop, converts to mono, resamples, and pads.
 
     CHOICES, TODO(verify): files shorter than `min_seconds` are skipped; one random crop per
     file per epoch (an epoch = one pass over the files); optional random gain off by default.
@@ -58,7 +58,13 @@ class AudioCropDataset(Dataset):
         """Read a crop beginning at a specified source-frame offset."""
         path, n_frames, sr = self.files[idx]
         seg = round(self.segment_seconds * sr)
-        audio, _ = sf.read(str(path), start=start, stop=min(start + seg, n_frames),dtype="float32", always_2d=True)   # [frames, channels], only this slice
+        if path.suffix.lower() == ".mp3":
+            # Decode short MP3 utterances from the beginning to avoid inexact frame seeks.
+            audio, _ = sf.read(str(path), dtype="float32", always_2d=True)
+            audio = audio[start:start + seg]
+        else:
+            audio, _ = sf.read(str(path), start=start, stop=min(start + seg, n_frames),
+                               dtype="float32", always_2d=True)
         wav = torch.from_numpy(audio).t().mean(dim=0, keepdim=True)  # [1, frames], mono
 
         if sr != self.sample_rate:
@@ -77,3 +83,16 @@ class AudioCropDataset(Dataset):
             wav = wav * (10 ** (gain_db / 20))
 
         return wav
+
+
+def balanced_indices(original_size, extra_size, seed):
+    """Alternate two independently shuffled pools in a concatenated dataset."""
+    rng = torch.Generator().manual_seed(seed)
+
+    def shuffled(n, offset):
+        while True:
+            for i in torch.randperm(n, generator=rng).tolist():
+                yield offset + i
+
+    for pair in zip(shuffled(original_size, 0), shuffled(extra_size, original_size)):
+        yield from pair

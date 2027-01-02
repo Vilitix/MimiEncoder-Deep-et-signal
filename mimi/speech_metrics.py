@@ -111,7 +111,7 @@ def word_errors(text, hypothesis):
     return row[-1], len(truth)
 
 
-def whisper_wer(pairs):
+def whisper_wer(pairs, *, beam_size=1):
     from faster_whisper import WhisperModel
 
     recognizer = WhisperModel("base", revision=WHISPER_REVISION, device="cpu", compute_type="int8",
@@ -123,7 +123,7 @@ def whisper_wer(pairs):
                     if line.startswith(path.stem + " "))
         row = {"clip": path.stem, "text": text}
         for key, audio in zip(("reference", "recon"), pair):
-            segments, _ = recognizer.transcribe(audio.numpy(), language="en", beam_size=1,
+            segments, _ = recognizer.transcribe(audio.numpy(), language="en", beam_size=beam_size,
                                                 temperature=0., condition_on_previous_text=False)
             row[key] = " ".join(s.text.strip() for s in segments)
             row[key + "_errors"], row["words"] = word_errors(text, row[key])

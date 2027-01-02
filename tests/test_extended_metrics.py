@@ -54,6 +54,8 @@ def test_schedule_and_ema_only_capture(tmp_path):
     assert schedule(40000) == ["quality", "wer", "abx_quick"]
     assert "abx_full" in schedule(50000)
     assert "listening" in schedule(100000)
+    assert schedule(168000) == ["mosnet"]
+    assert schedule(168000, final_step=168000) == schedule(100000)
     ckpt = tmp_path / "last.pt"
     torch.save(dict(step=36000, ema=torch.ones(2), cfg={}, opt_g={}), ckpt)
     assert capture(ckpt, tmp_path, 36000) == 36000

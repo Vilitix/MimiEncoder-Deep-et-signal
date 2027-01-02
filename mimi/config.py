@@ -84,6 +84,7 @@ class LossConfig:
     distill_weight: float = 1.0       # TODO(verify)  weight of the WavLM cosine distillation
     commit_weight: float = 1.0        # TODO(verify)  VQ commitment loss
     use_reconstruction_losses: bool = False  # ablation in the paper: L1/mel recon losses
+    asr_weight: float = 0.0          # optional English CTC on reconstructed audio
 
 
 @dataclass
@@ -99,6 +100,7 @@ class TrainConfig:
     disc_lr: float = 8e-4             # TODO(verify)
     accum_steps: int = 1
     warmup_steps: int = 0
+    warmup_after: int = 0  # completed updates before a new warmup on resume
     decay_steps: int = 0
     schedule_steps: int | None = None  # fixed horizon, independent of stopping/resuming
     warmup_start_factor: float = 0.01
@@ -109,18 +111,19 @@ class TrainConfig:
             raise ValueError("Generator and discriminator peak rates must be finite and positive")
         if not (0 <= self.warmup_start_factor <= 1 and 0 <= self.min_lr_factor <= 1):
             raise ValueError("Learning rate factors must be in [0, 1]")
-        if self.num_steps < 1 or self.warmup_steps < 0 or self.decay_steps < 0:
+        if self.num_steps < 1 or self.warmup_after < 0 or self.warmup_steps < 0 or self.decay_steps < 0:
             raise ValueError("Steps must be positive and phase lengths nonnegative")
         if self.decay_steps and self.schedule_steps is None:
             self.schedule_steps = self.num_steps  # persist the original end step in the checkpoint
         if self.schedule_steps is not None:
-            if self.schedule_steps < max(1, self.warmup_steps) + self.decay_steps:
+            if self.schedule_steps < self.warmup_after + max(1, self.warmup_steps) + self.decay_steps:
                 raise ValueError("Schedule needs room for at least one peak update before decay")
 
     def lr_factor(self, update: int) -> float:
         """Multiplier for a one-based optimizer update. A one-step warmup reaches peak immediately."""
-        if update < self.warmup_steps:
-            progress = (update - 1) / (self.warmup_steps - 1)
+        local_step = update - self.warmup_after
+        if 0 < local_step < self.warmup_steps:
+            progress = (local_step - 1) / (self.warmup_steps - 1)
             return self.warmup_start_factor + (1 - self.warmup_start_factor) * progress
         if self.decay_steps:
             end = self.schedule_steps if self.schedule_steps is not None else self.num_steps

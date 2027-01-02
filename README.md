@@ -3,6 +3,21 @@
 Re-implementation of **Mimi**, the neural audio codec from the Moshi paper
 ([Défossez et al., 2024, arXiv:2410.00037](https://arxiv.org/abs/2410.00037), §3.3).
 
+## Phase two · frozen 118k codec
+
+Use **`mimi_118k_ema`** for new token datasets. The [local ZIP](runs/handoff/mimi_118k.zip)
+contains the EMA weights, inference code, dependencies list and [tokenization guide](runs/handoff/mimi_118k/README.md).
+The full training checkpoint remains at `runs/wer02/ctc/last.pt`. The assets under
+`runs/` stay local and are excluded from Git.
+
+```bash
+.venv/bin/python runs/handoff/mimi_118k/tokenize_audio.py --check
+.venv/bin/python runs/handoff/mimi_118k/tokenize_audio.py speech.wav speech.safetensors
+```
+
+Keep the codec ID and weights SHA-256 with the tokens. Regenerate any earlier
+tokens in a separate directory before using the 118k vocabulary.
+
 ## The model, in one picture
 
 ```

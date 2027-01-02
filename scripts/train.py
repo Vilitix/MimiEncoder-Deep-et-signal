@@ -13,6 +13,7 @@ One step:
         + feat_w * feature_matching_loss(fm_r, fm_f)
         + commit_w * out.commit_loss
         + distill_w * cosine_distillation_loss(head(out.semantic_latent), teacher(wav))
+        + asr_w * recognition_loss(wav, out.wav_hat)  # optional
     -> opt_g step  (model + distillation head)
     ema.update(model)
 
@@ -32,6 +33,7 @@ import argparse
 import copy
 import itertools
 import math
+import shutil
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -41,7 +43,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from mimi import MimiConfig, MimiModel
-from mimi.data import AudioCropDataset
+from mimi.data import AudioCropDataset, balanced_indices
 from mimi.evaluation import CodecValidation, codebook_stats
 from mimi.losses import (
     DistillationHead,
@@ -53,6 +55,7 @@ from mimi.losses import (
     generator_hinge_loss,
 )
 from mimi.losses.adversarial import l1_waveform_loss, multi_scale_mel_loss
+from mimi.losses.asr import RecognitionLoss
 
 
 def build_optimizers(model: torch.nn.Module, head: torch.nn.Module, disc: torch.nn.Module, cfg: MimiConfig):
@@ -120,8 +123,11 @@ def _codebook_usage(codes: torch.Tensor, bins: int) -> list[float]:
 
 
 def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
-               grad_clip: float | None = None, counts: torch.Tensor | None = None) -> dict[str, float]:
+               grad_clip: float | None = None, counts: torch.Tensor | None = None,
+               asr: RecognitionLoss | None = None) -> dict[str, float]:
     """Average microbatch gradients before clipping each optimizer once."""
+    if cfg.loss.asr_weight and asr is None:
+        raise ValueError("A positive ASR weight requires a recognizer")
     batches = (batch,) if isinstance(batch, torch.Tensor) else batch
     n = len(batches)
     model.train()
@@ -159,7 +165,7 @@ def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
     opt_d.step()
     logs = {}
     for wav in batches:
-        result = backward_g(wav, out if n == 1 else model(wav), head, teacher, disc, cfg, counts, n)
+        result = backward_g(wav, out if n == 1 else model(wav), head, teacher, disc, cfg, counts, n, asr)
         for key, value in result.items():
             logs[key] = logs.get(key, 0.) + value / n
     params = [p for group in opt_g.param_groups for p in group["params"]]
@@ -169,7 +175,7 @@ def train_step(batch, model, head, teacher, disc, opt_g, opt_d, cfg: MimiConfig,
     return logs
 
 
-def backward_g(wav, out, head, teacher, disc, cfg, counts, n):
+def backward_g(wav, out, head, teacher, disc, cfg, counts, n, asr=None):
     lw = cfg.loss
     # --- generator update ---
     # D's weights are frozen for this step: gradient flows THROUGH D into wav_hat, not into D.
@@ -190,6 +196,14 @@ def backward_g(wav, out, head, teacher, disc, cfg, counts, n):
         loss_distill = cosine_distillation_loss(head(out.semantic_latent), target)
         loss_g = loss_g + lw.distill_weight * loss_distill
         logs["distill"] = loss_distill.item()
+
+    if lw.asr_weight:
+        loss_asr = asr(wav, out.wav_hat)
+        if not torch.isfinite(loss_asr):
+            raise FloatingPointError("Non-finite ASR loss")
+        weighted = lw.asr_weight * loss_asr
+        loss_g = loss_g + weighted
+        logs.update(asr_ctc=loss_asr.item(), asr_weighted=weighted.item())
 
     if lw.use_reconstruction_losses:  # ablation only: the paper trains without them
         loss_l1 = l1_waveform_loss(wav, out.wav_hat)
@@ -263,10 +277,30 @@ def training_writer(log_dir: Path, port: int | None, step: int):
     return SummaryWriter(log_dir, purge_step=step + 1 if step else None, flush_secs=5)
 
 
+def add_speed_options(parser):
+    parser.add_argument("--compile-transformers", choices=("default", "max-autotune-no-cudagraphs"),
+                        help="compile only the two fixed-shape Transformer stacks with Inductor")
+    parser.add_argument("--cudnn-benchmark", action="store_true", help="autotune cuDNN convolutions")
+    parser.add_argument("--disc-channels-last", action="store_true", help="use channels-last Conv2d weights")
+
+
+def configure_speed(args, model, disc):
+    # Called after creating the eager EMA. In-place compilation preserves state_dict keys.
+    if args.cudnn_benchmark:
+        torch.backends.cudnn.benchmark = True
+    if args.disc_channels_last:
+        disc.to(memory_format=torch.channels_last)
+    if args.compile_transformers:
+        for stack in (model.encoder_transformer, model.decoder_transformer):
+            stack.compile(fullgraph=True, dynamic=False, mode=args.compile_transformers)
+
+
 def main():
     started = time.monotonic()
     parser = argparse.ArgumentParser()
+    add_speed_options(parser)
     parser.add_argument("--data", required=True)
+    parser.add_argument("--mix-data", help="alternate original crops with crops from a second WAV/FLAC/MP3 root")
     parser.add_argument("--val-data", help="held-out WAV/FLAC directory for fixed-rate validation")
     parser.add_argument("--val-every", type=int, default=1000, help="steps between validations")
     parser.add_argument("--val-clips", type=int, default=64, help="maximum number of fixed 4-second crops")
@@ -275,11 +309,14 @@ def main():
     parser.add_argument("--data-seed", type=int, help="independent shuffle and worker seed for matched trials")
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--segment-seconds", type=float, default=None)
+    parser.add_argument("--min-train-seconds", type=float, default=1.,
+                        help="minimum file length in both training pools, independent of crop length")
     parser.add_argument("--steps", type=int, default=None, help="default: cfg.train.num_steps (4M)")
     parser.add_argument("--max-minutes", type=float, help="stop after this many minutes, then save and validate")
     parser.add_argument("--lr", type=float, help="generator peak LR")
     parser.add_argument("--disc-lr", type=float, help="discriminator peak LR")
     parser.add_argument("--warmup-steps", type=int, help="linear warmup updates (default 0)")
+    parser.add_argument("--warmup-after", type=int, help="global update immediately before warmup starts")
     parser.add_argument("--warmup-start-factor", type=float, help="initial fraction of each peak LR (default 0.01)")
     parser.add_argument("--decay-steps", type=int, help="final cosine decay updates for WSD (default 0)")
     parser.add_argument("--min-lr-factor", type=float, help="final fraction of each peak LR (default 0.1)")
@@ -290,8 +327,12 @@ def main():
     parser.add_argument("--tensorboard", nargs="?", const=6006, type=int, metavar="PORT",
                         help="serve the dashboard on 127.0.0.1 during training (default port 6006)")
     parser.add_argument("--save-every", type=int, default=5000)
+    parser.add_argument("--keep-step", type=int, action="append", default=[],
+                        help="also retain this update when last.pt is replaced (repeatable)")
     parser.add_argument("--grad-clip", type=float, default=None)
     parser.add_argument("--no-distill", action="store_true", help="skip WavLM (quick tests, ablation)")
+    parser.add_argument("--asr-weight", type=float, help="English CTC loss weight (default 0, inherited on resume)")
+    parser.add_argument("--asr-model", default="data/metrics/asr_ctc", help="local wav2vec2-base-960h directory")
     parser.add_argument("--wavlm-layer", type=int, default=None, help="WavLM hidden layer; default: last")
     parser.add_argument("--resume", default=None, help="checkpoint to resume from")
     parser.add_argument("--seed", type=int, default=0)
@@ -307,21 +348,26 @@ def main():
         parser.error("TensorBoard port must be in 0..65535")
     if args.grad_clip is not None and (not math.isfinite(args.grad_clip) or args.grad_clip <= 0):
         parser.error("--grad-clip must be finite and positive")
+    if not math.isfinite(args.min_train_seconds) or args.min_train_seconds <= 0:
+        parser.error("--min-train-seconds must be finite and positive")
     if args.log_every <= 0 or args.save_every <= 0:
         parser.error("Logging and checkpoint intervals must be positive")
 
     if args.val_every <= 0 or args.val_clips <= 0:
         parser.error("Validation interval and clip count must be positive")
-    if args.val_data:
-        train_root, val_root = Path(args.data).resolve(), Path(args.val_data).resolve()
-        if train_root.is_relative_to(val_root) or val_root.is_relative_to(train_root):
-            parser.error("Use separate, non-overlapping training and validation directories")
+    roots = [Path(p).resolve() for p in (args.data, args.mix_data, args.val_data) if p]
+    if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in itertools.combinations(roots, 2)):
+        parser.error("Use separate, non-overlapping training and validation directories")
 
     torch.manual_seed(args.seed)
     ckpt = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     cfg = ckpt["cfg"] if ckpt is not None else MimiConfig()
+    if args.asr_weight is not None:
+        cfg.loss.asr_weight = args.asr_weight
+    if not math.isfinite(cfg.loss.asr_weight) or cfg.loss.asr_weight < 0:
+        parser.error("--asr-weight must be finite and nonnegative")
     for key in ("accum_steps", "batch_size", "segment_seconds", "lr", "disc_lr", "warmup_steps",
-                "warmup_start_factor", "decay_steps", "min_lr_factor", "schedule_steps"):
+                "warmup_after", "warmup_start_factor", "decay_steps", "min_lr_factor", "schedule_steps"):
         if getattr(args, key) is not None:
             setattr(cfg.train, key, getattr(args, key))
     if args.steps is not None:
@@ -331,20 +377,30 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     t = cfg.train
+    if t.warmup_after > (ckpt["step"] if ckpt else 0):
+        parser.error("--warmup-after cannot exceed the resumed step")
     if t.accum_steps < 1:
         parser.error("--accum-steps must be positive")
-    print(f"Peak LR G={t.lr:g} D={t.disc_lr:g}, warmup={t.warmup_steps}, "
+    print(f"Peak LR G={t.lr:g} D={t.disc_lr:g}, warmup={t.warmup_steps} after {t.warmup_after}, "
           f"decay={t.decay_steps}, decay end={t.schedule_steps if t.decay_steps else 'off'}")
     device = torch.device(args.device)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # --- data ---
-    dataset = AudioCropDataset(args.data, sample_rate=cfg.sample_rate, segment_seconds=cfg.train.segment_seconds)
+    dataset = AudioCropDataset(args.data, cfg.sample_rate, t.segment_seconds, min_seconds=args.min_train_seconds)
+    sampler = None
+    if args.mix_data:
+        extra = AudioCropDataset(args.mix_data, cfg.sample_rate, t.segment_seconds,
+                                 extensions=(".wav", ".flac", ".mp3"), min_seconds=args.min_train_seconds)
+        print(f"Mixing {len(dataset)} original and {len(extra)} additional files at 50:50")
+        sampler = balanced_indices(len(dataset), len(extra), args.data_seed if args.data_seed is not None else args.seed)
+        dataset = dataset + extra
     loader = DataLoader(
         dataset,
         batch_size=cfg.train.batch_size,
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         generator=torch.Generator().manual_seed(args.data_seed) if args.data_seed is not None else None,
         drop_last=len(dataset) >= cfg.train.batch_size,
         num_workers=args.num_workers,
@@ -353,7 +409,7 @@ def main():
     )
     print(f"{len(dataset)} files, batch {cfg.train.batch_size} x {cfg.train.segment_seconds}s, accum {t.accum_steps}, device {device}")
 
-    validation = CodecValidation(val_root, cfg, args.val_clips) if args.val_data else None
+    validation = CodecValidation(Path(args.val_data).resolve(), cfg, args.val_clips) if args.val_data else None
     counts = torch.zeros(cfg.quantizer.n_q, cfg.quantizer.bins, dtype=torch.long, device=device)
 
     # --- models ---
@@ -375,6 +431,13 @@ def main():
     if ckpt is not None:
         ema.model.load_state_dict(ckpt["ema"])
         del ckpt
+    configure_speed(args, model, disc)
+    asr = None
+    if cfg.loss.asr_weight:
+        # Preserve the control's random stream during CPU model initialization.
+        with torch.random.fork_rng(devices=[]):
+            asr = RecognitionLoss.from_local(args.asr_model, cfg.sample_rate).eval().to(device)
+        print(f"Frozen English ASR {args.asr_model}, CTC weight {cfg.loss.asr_weight}")
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"Mimi {n_params:.1f}M params, discriminator {sum(p.numel() for p in disc.parameters()) / 1e6:.2f}M")
@@ -391,7 +454,7 @@ def main():
                 preview = microbatches[0][:2].clone()  # compare the same crops throughout this invocation
             rates = set_learning_rates(opt_g, opt_d, cfg, step + 1)
             logs = train_step(microbatches, model, head, teacher, disc, opt_g, opt_d, cfg,
-                              grad_clip=args.grad_clip, counts=counts)
+                              grad_clip=args.grad_clip, counts=counts, asr=asr)
             ema.update(model)
             step += 1
 
@@ -428,8 +491,21 @@ def main():
                 clipped = {"g": 0, "d": 0}
                 counts.zero_()
 
-            if step % args.save_every == 0 or final:
+            if step % args.save_every == 0 or step in args.keep_step or final:
+                if args.mix_data and shutil.disk_usage(out_dir).free < 4 * 2**30:
+                    raise RuntimeError("Less than 4 GiB free before saving the mixed-data checkpoint")
                 save_checkpoint(out_dir / "last.pt", step, model, ema, head, disc, opt_g, opt_d, cfg)
+                if step in args.keep_step:
+                    retained = out_dir / f"step_{step}.pt"
+                    retained.hardlink_to(out_dir / "last.pt")
+                    if t.decay_steps and step == t.schedule_steps - t.decay_steps:
+                        saved = torch.load(retained, mmap=True, weights_only=False, map_location="cpu")
+                        if (saved["step"] != step or not {"model", "ema", "disc", "head", "cfg"} <= saved.keys()
+                                or any(group["lr"] != peak for key, peak in (("opt_g", t.lr), ("opt_d", t.disc_lr))
+                                       for group in saved[key]["param_groups"])):
+                            raise RuntimeError(f"Invalid pre-decay checkpoint at {retained}")
+                        del saved
+                        print(f"Verified pre-decay checkpoint {retained} at peak learning rates.", flush=True)
                 if validation is None:
                     save_audio_samples(out_dir / "samples", step, ema.model, preview, cfg.sample_rate, writer=writer)
 

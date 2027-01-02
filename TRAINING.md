@@ -218,3 +218,129 @@ For a single saved EMA use `python -m scripts.score_codec --checkpoint PATH
 local training checkpoints. The current background evaluator uses isolated
 optional packages in `data/metrics/packages` to avoid changing the trainer's
 active environment.
+
+## extension01 · continuing from 50k or 100k
+
+The original checkpoints stay in `runs/B_100k`. The two pilots compare
+**checkpoint and schedule together**. These results cannot isolate the effect
+of checkpoint age. Both use the same data seed, 8 × 2 s crops, FP32 and
+gradient clipping at 1. Each batch alternates four original and four new
+utterances, independently reshuffling each pool as it runs out.
+
+The extension uses the remaining Emilia-YODAS clips in EN-B000000 and
+FR-B000000 plus part of EN-B000001. With those three archives under
+`data/archives/Emilia-YODAS/{EN,FR}`, `python -m scripts.prepare_extension`
+builds a separate split under `data/extension`. It keeps 100 hours as
+original MP3s to save space, skips existing clip IDs, and reserves 12 English
+and four French validation clips from distinct source videos excluded from
+both training pools. Different source videos can still contain the same speaker.
+
+| Trial | Pilot | Peak G / D | Pre-decay | End if selected |
+|---|---|---|---|---|
+| A_from_50k | 50k–55k | 4e-4 / 8e-4 | 105k | 118k |
+| B_from_100k | 100k–105k | 2e-4 / 4e-4 | 155k | 168k |
+
+B starts at 4e-5 / 8e-5 and warms up over 2,000 updates. Both schedules
+reserve the last 13,000 updates for cosine decay to 10% of peak. The
+`--warmup-after` offset and the absolute `--schedule-steps` horizon are
+saved with the training config. The pilot endpoint, pre-decay and final
+checkpoints are retained via hard links as `last.pt` rolls over.
+Both pilots restart at 1,000 additional updates with the same new shuffle
+and crop seeds. The schedule continues from the saved step.
+
+The eight-hour estimate covers two 5k pilots and 63k more updates for the
+winner, a total of 73k updates or 324.4 nominal audio hours. There is no
+wall-clock cutoff. The final listening panel, WER, quality and ABX metrics
+also run at the selected endpoint outside their usual cadence.
+
+### Continuing from the last peak-rate update
+
+The winner's `pre_decay_checkpoint` in `runs/extension01/selection.json`
+points to either `A_from_50k/step_105000.pt` or `B_from_100k/step_155000.pt`
+under `runs/extension01`. Only the winner reaches this milestone. Before
+the first decay update, the trainer reopens the retained checkpoint and checks
+the step, model components and peak rates of both optimizers. The file also
+contains the EMA and schedule. Look for `Verified pre-decay checkpoint` in
+the training log. The first lower-rate update is 105001 or 155001.
+
+To extend the plateau later, use this file with `--resume` in a fresh output
+directory and move `--schedule-steps` to the new absolute decay endpoint.
+For example, another 20k peak updates followed by the same 13k decay means
+setting both `--steps` and `--schedule-steps` to 138000 for A or 188000
+for B. Increasing only `--steps` would immediately start the saved decay.
+
+### Selection and monitoring
+
+The selection score gives equal weight to STOI and (ViSQOL − 1) / 4.
+Average the last three 16-clip LibriTTS-R scores, then average that value
+with the 16-clip Emilia score at the pilot endpoint. The higher score earns
+63,000 additional updates. WER, ABX and perceptual estimates are tracked
+separately. Confirm the final checkpoint on 64 additional LibriTTS-R clips
+and compare against the original 100k model before changing the phase-two codec.
+
+The local service is `mimi-extension01.service`. Inspect
+`runs/extension01/run.log`, `selection.json` after both pilots, and each
+trial's `train.log` and `metrics.log`. If interrupted, after confirming the
+service is stopped, resume from the project root with
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=2 .venv/bin/python -u -m scripts.extend
+```
+
+This reuses completed stages and the most recent atomic checkpoint.
+A manual restart reshuffles crops and does not restore the exact RNG stream.
+Keep at least 4 GiB available before each save. The trainer checks free
+space before writing a mixed-data checkpoint.
+
+### Throughput on the RTX 5070 Ti
+
+For single training jobs, `--cudnn-benchmark` tunes the convolution algorithms.
+`--compile-transformers default` uses Inductor on the encoder and decoder
+Transformer stacks after the EMA copy has been initialized. The quantizer
+stays eager because it mutates codebooks and samples a varying number of
+levels. The EMA, optimizer, teacher and validation code also stay eager.
+These options keep the original dtype settings. Floating-point results can
+differ across kernels, and cuDNN can choose different algorithms across runs.
+
+Run the following on an idle GPU from the project root to compare throughput.
+Each process restores the same 50k model, both optimizers and EMA in memory.
+It preloads identical batches of mixed speech, resets the random seed, runs
+five warmup steps and times 20 full updates with CUDA synchronization.
+It writes no checkpoint. Startup, I/O, metric jobs, and validation are
+excluded from the steady-state timing.
+
+```bash
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=2
+.venv/bin/python -m scripts.bench_step
+.venv/bin/python -m scripts.bench_step --cudnn-benchmark
+.venv/bin/python -m scripts.bench_step --compile-transformers default
+.venv/bin/python -m scripts.bench_step --cudnn-benchmark --compile-transformers default
+```
+
+The optional `scripts.bench_compile` probe compares a single encoder Transformer
+stack with eager execution, checks relative output and gradient errors, and
+times one STFT discriminator scale in its two discriminator modes. On the
+encoder, default compilation took 32.8 s for the first pass with backward,
+then 5.64 ms per pass. Maximum autotuning without CUDA graphs took 172.8 s,
+then 5.36 ms. That marginal difference would save only about 30 s across
+55,000 steps even if both stacks gained equally.
+
+The six matched runs used PyTorch 2.16.0+cu132 on the RTX 5070 Ti.
+Median times for the 20 timed updates are below. The sampled codebook
+counts matched at all 25 steps including warmup. The benchmark measures
+throughput and finite gradients. It does not establish convergence.
+
+| Settings | ms/update | Peak allocated GiB |
+|---|---:|---:|
+| Original | 571.6 | 8.42 |
+| Compile Transformers, default | 566.2 | 8.42 |
+| Channels-last discriminator weights | 571.9 | 8.42 |
+| cuDNN benchmark | 379.8 | 8.63 |
+| cuDNN benchmark + default compilation | 373.2 | 8.63 |
+| Both + channels-last discriminator weights | 373.5 | 8.63 |
+
+Both pilots and the winner use `--cudnn-benchmark --compile-transformers default`.
+The original 300-update trial was set aside before the first checkpoint.
+Its logs and the timing results are under `runs/extension01/speed/`.
+The ratio of median step times implies 1.53× throughput and about three
+hours saved on 55,000 updates before startup and evaluation costs.

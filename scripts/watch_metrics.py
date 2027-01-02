@@ -12,13 +12,13 @@ import torch
 from scripts.listening import build_page
 
 
-def schedule(step):
+def schedule(step, final_step=None):
     if step <= 0 or step % 1000:
         return []
-    if step % 5000:
+    if step % 5000 and step != final_step:
         return ["mosnet"]
     jobs = ["quality", "wer", "abx_quick"]
-    if step % 25000 == 0:
+    if step % 25000 == 0 or step == final_step:
         jobs.extend(["listening", "confirmation", "abx_full"])
     return jobs
 
@@ -53,7 +53,7 @@ def process(path, out, official, tasks):
     return True
 
 
-def watch(run, start, until, official, worker):
+def watch(run, start, until, official, worker, score_final=False):
     out = run / "extended"
     out.mkdir(exist_ok=True, parents=True)
     checkpoint = run / "last.pt"
@@ -78,7 +78,8 @@ def watch(run, start, until, official, worker):
         pending = []
         for path in sorted(out.glob(".pending_ema_*.pt")):
             n = int(path.stem.split("_")[-1])
-            tasks = [task for task in schedule(n) if not (out / f"{task}_{n:07d}.json").exists()]
+            tasks = [task for task in schedule(n, until if score_final else None)
+                     if not (out / f"{task}_{n:07d}.json").exists()]
             if not schedule(n):
                 raise ValueError(f"Unrecognized snapshot {path}")
             if not tasks:
@@ -104,10 +105,11 @@ def main():
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--start", type=int, default=1000)
     parser.add_argument("--until", type=int, required=True)
+    parser.add_argument("--score-final", action="store_true", help="run full metrics at the final 1k checkpoint")
     parser.add_argument("--official", type=Path, default=Path("runs/kyutai/extended"))
     args = parser.parse_args()
     with ThreadPoolExecutor(max_workers=1) as worker:
-        watch(args.run, args.start, args.until, args.official, worker)
+        watch(args.run, args.start, args.until, args.official, worker, args.score_final)
 
 
 if __name__ == "__main__":

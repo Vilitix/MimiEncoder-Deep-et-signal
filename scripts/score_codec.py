@@ -18,6 +18,9 @@ from mimi.evaluation import CodecValidation
 from mimi.speech_metrics import quality, whisper_wer
 from scripts.evaluate_kyutai import KyutaiCodec, REVISION
 
+# Keep the original greedy results and beam-search results in separate files and panels.
+WER_BEAMS = {"wer": 1, "wer_extra": 1, "wer_extra_beam5": 5}
+
 
 def load_codec(checkpoint):
     if checkpoint is None:
@@ -34,7 +37,7 @@ def load_codec(checkpoint):
 def report(out, step, source, name, metrics, **details):
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{name}_{step:07d}.json"
-    if name == "wer":
+    if name in WER_BEAMS:
         for key in ("reference", "recon"):
             metrics[key + "_median_utterance_pct"] = median(
                 100 * r[key + "_errors"] / r["words"] for r in details["clips"] if r["words"])
@@ -76,8 +79,17 @@ def validation_pairs(model, root, confirmation):
         yield path, torch.stack((clip[0], reconstruct(model, clip[0])))
 
 
-def wer_pairs(model, root):
-    for path in random.Random(42).sample(speech_files(root), 32):
+def wer_panel(paths, extra=False):
+    rng = random.Random(42)
+    primary = rng.sample(paths, 32)
+    if not extra:
+        return primary
+    excluded = set(primary)
+    return rng.sample([p for p in paths if p not in excluded], 200)
+
+
+def wer_pairs(model, root, extra=False):
+    for path in wer_panel(speech_files(root), extra):
         samples, sr = sf.read(path, dtype="float32")
         if sr != 16000:
             raise ValueError(path)
@@ -97,7 +109,8 @@ def main():
     parser.add_argument("--assets", type=Path, default=Path("data/metrics"))
     parser.add_argument("--val-data", type=Path, default=Path("data/val"))
     parser.add_argument("--tasks", nargs="+", required=True,
-                        choices=["abx_full", "abx_quick", "mosnet", "quality", "confirmation", "wer", "listening"])
+                        choices=["abx_full", "abx_quick", "mosnet", "quality", "confirmation",
+                                 *WER_BEAMS, "listening"])
     args = parser.parse_args()
     model, step, source = load_codec(args.checkpoint)
     print(f"Scoring {source}, step {step}", flush=True)
@@ -112,8 +125,9 @@ def main():
             clips = export_audio(model, args.val_data, args.out, reconstruct, step)
             report(args.out, step, source, task, {}, clips=clips)
         else:
-            if task == "wer":
-                metrics, rows = whisper_wer(wer_pairs(model, args.assets))
+            if task in WER_BEAMS:
+                metrics, rows = whisper_wer(wer_pairs(model, args.assets, extra=task != "wer"),
+                                            beam_size=WER_BEAMS[task])
             else:
                 pairs = validation_pairs(model, args.val_data, task == "confirmation")
                 metrics, rows = quality(pairs, args.assets, task != "mosnet")
